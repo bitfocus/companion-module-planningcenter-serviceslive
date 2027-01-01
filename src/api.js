@@ -413,6 +413,8 @@ module.exports = {
 					//plan was moved, let's process the results
 					self.lastServiceTypeId = serviceTypeId
 					self.lastPlanId = planId
+					self.rosterOnlyPlan = undefined
+					self.pollingGeneration = Symbol('polling generation')
 					self.processLiveData(result)
 					self.startInterval()
 				})
@@ -432,6 +434,7 @@ module.exports = {
 		try {
 			let serviceTypeId = self.lastServiceTypeId
 			let planId = self.lastPlanId
+			const generation = self.pollingGeneration
 
 			if (serviceTypeId && planId) {
 				let url = `${baseAPIUrl}/service_types/${serviceTypeId}/plans/${planId}/live?include=items,current_item_time`
@@ -439,9 +442,22 @@ module.exports = {
 				self
 					.doRest('GET', url, {})
 					.then(function (result) {
-						self.processLiveData(result)
+						if (
+							self.lastServiceTypeId === serviceTypeId &&
+							self.lastPlanId === planId &&
+							self.pollingGeneration === generation &&
+							!self.isRosterOnlyPlan()
+						)
+							self.processLiveData(result)
 					})
 					.catch(function (message) {
+						if (
+							self.lastServiceTypeId !== serviceTypeId ||
+							self.lastPlanId !== planId ||
+							self.pollingGeneration !== generation ||
+							self.isRosterOnlyPlan()
+						)
+							return
 						self.log('error', 'Error Getting LIVE data: ' + message)
 						self.updateStatus(InstanceStatus.ConnectionFailure, 'Error Getting LIVE data: ' + message)
 						if (self.config.verbose) {
@@ -472,6 +488,14 @@ module.exports = {
 
 	processLiveData: function (result) {
 		let self = this
+		const serviceTypeId = self.lastServiceTypeId
+		const planId = self.lastPlanId
+		const pollingGeneration = self.pollingGeneration
+		const stillSelected = () =>
+			self.lastServiceTypeId === serviceTypeId &&
+			self.lastPlanId === planId &&
+			self.pollingGeneration === pollingGeneration &&
+			!self.isRosterOnlyPlan()
 
 		try {
 			if (result.errors) {
@@ -522,7 +546,7 @@ module.exports = {
 
 						//get the length of only the ones without type of header
 						let itemsWithoutHeader = items.filter(
-							(item) => item.attributes.item_type !== 'header' && item.type === 'Item'
+							(item) => item.attributes.item_type !== 'header' && item.type === 'Item',
 						)
 
 						if (itemsWithoutHeader) {
@@ -555,6 +579,7 @@ module.exports = {
 						}
 
 						self.getItemNotes(item.id).then((notes) => {
+							if (!stillSelected()) return
 							let variableObj = {}
 
 							//loop through every item category and clear the variable for that category
@@ -606,6 +631,7 @@ module.exports = {
 									}
 
 									self.getItemNotes(items[i].id).then((notes) => {
+										if (!stillSelected()) return
 										let variableObj = {}
 
 										//loop through every item category and clear the variable for that category
@@ -652,7 +678,7 @@ module.exports = {
 						(item) =>
 							item.attributes.item_type !== 'header' &&
 							item.type === 'Item' &&
-							item.attributes.service_position == 'pre'
+							item.attributes.service_position == 'pre',
 					)
 					let preServiceItemsLength = 0
 					if (preServiceItems) {
@@ -693,14 +719,24 @@ module.exports = {
 			return Promise.reject('No Service Type Id set. Please select a service type first.')
 		}
 
+		const serviceTypeId = self.lastServiceTypeId
+		const planId = self.lastPlanId
+		const generation = self.pollingGeneration
 		return new Promise(function (resolve, reject) {
 			self
 				.doRest(
 					'GET',
-					`https://api.planningcenteronline.com/services/v2/service_types/${self.lastServiceTypeId}/item_note_categories`,
-					{}
+					`https://api.planningcenteronline.com/services/v2/service_types/${serviceTypeId}/item_note_categories`,
+					{},
 				)
 				.then(function (result) {
+					if (
+						self.lastServiceTypeId !== serviceTypeId ||
+						self.lastPlanId !== planId ||
+						self.pollingGeneration !== generation ||
+						self.isRosterOnlyPlan()
+					)
+						return resolve([])
 					// Process the result and assign to self.planItemNoteCategories for both currentitem and nextitem
 					self.planItemNoteCategories = result.data.map((category) => {
 						return {
@@ -739,7 +775,7 @@ module.exports = {
 				.doRest(
 					'GET',
 					`https://api.planningcenteronline.com/services/v2/service_types/${self.lastServiceTypeId}/plans/${self.lastPlanId}/items/${itemId}/item_notes`,
-					{}
+					{},
 				)
 				.then(function (result) {
 					resolve(result.data)
@@ -818,6 +854,93 @@ module.exports = {
 		}
 	},
 
+	// Resolve explicitly selected plans directly instead of relying on the future-only cache.
+	async selectPlanForPolling(planId, serviceTypeId, rosterOnly = false) {
+		const selection = Symbol('plan selection')
+		this.pendingPlanSelection = selection
+		const previousPlan = this.lastPlanId
+		const previousService = this.lastServiceTypeId
+		const cached = this.currentState.internal.plans.find((plan) => String(plan.id) === planId)
+		const typeId = String(
+			serviceTypeId ||
+				this.getServiceIdFromPlanId(planId) ||
+				cached?.relationships?.service_type?.data?.id ||
+				this.config.servicetypeid ||
+				this.config.servicetypeid_polling ||
+				'',
+		).trim()
+		if (!/^\d+$/.test(planId) || Number(planId) === 0 || !/^\d+$/.test(typeId) || Number(typeId) === 0) {
+			throw new Error('Enter a valid plan ID and service type ID.')
+		}
+		const isCurrent = () =>
+			this.pendingPlanSelection === selection &&
+			this.lastPlanId === previousPlan &&
+			this.lastServiceTypeId === previousService
+		let result
+		try {
+			result = await this.doRest('GET', `${baseAPIUrl}/service_types/${typeId}/plans/${planId}`, {})
+		} catch (error) {
+			if (!isCurrent()) return
+			throw error
+		}
+		if (!isCurrent()) return
+		const plan = result?.data
+		const returnedType = plan?.relationships?.service_type?.data?.id
+		if (!plan || String(plan.id) !== planId || !plan.attributes || (returnedType && String(returnedType) !== typeId)) {
+			throw new Error('Planning Center did not return the requested plan.')
+		}
+		const services = this.currentState.internal.services
+		if (!services.some((service) => String(service.id) === typeId)) {
+			try {
+				const service = (await this.doRest('GET', `${baseAPIUrl}/service_types/${typeId}`, {}))?.data
+				if (!isCurrent()) return
+				if (String(service?.id) === typeId && service.attributes) services.push(service)
+			} catch (error) {
+				if (!isCurrent()) return
+				this.log('warn', 'Unable to read service type metadata: ' + error)
+			}
+		}
+		const plans = this.currentState.internal.plans
+		const index = plans.findIndex((entry) => String(entry.id) === planId)
+		if (index >= 0) plans[index] = plan
+		else plans.push(plan)
+
+		// Commit only after validating; failed selections leave the current polling session intact.
+		this.stopInterval()
+		this.lastServiceTypeId = typeId
+		this.lastPlanId = planId
+		this.lastPlanItemId = undefined
+		this.rosterOnlyPlan = rosterOnly ? { serviceTypeId: typeId, planId } : undefined
+		this.pendingPlanSelection = undefined
+		this.pollingGeneration = Symbol('polling generation')
+		for (const key of Object.keys(this.currentState.dynamicVariables)) {
+			if (key.startsWith('plan_'))
+				this.currentState.dynamicVariables[key] = key === 'plan_currentitem_time_remaining_seconds' ? 0 : ''
+		}
+		this.currentState.dynamicVariables.plan_title = plan.attributes.title || ''
+		this.currentState.dynamicVariables.plan_series = plan.attributes.series_title || ''
+		this.scheduledPeople = []
+		this.planItemNoteCategories = []
+		this.CHOICES_POSITIONS = [{ id: 'scheduled_no_people', label: 'No people scheduled' }]
+		this.CHOICES_TEAMS = [{ id: 'scheduled_no_teams', label: 'No teams scheduled' }]
+		this.initVariables()
+		this.initFeedbacks()
+		this.initPresets()
+		this.checkVariables()
+		this.checkFeedbacks()
+		this.updateStatus(InstanceStatus.Ok)
+		if (this.config.polling) this.getTeamPositions()
+		this.startInterval()
+	},
+
+	isRosterOnlyPlan() {
+		return (
+			!!this.rosterOnlyPlan &&
+			this.rosterOnlyPlan.serviceTypeId === this.lastServiceTypeId &&
+			this.rosterOnlyPlan.planId === this.lastPlanId
+		)
+	},
+
 	startInterval: function () {
 		let self = this
 
@@ -833,18 +956,22 @@ module.exports = {
 			if (self.config.polling == true) {
 				if (self.lastServiceTypeId && self.lastPlanId) {
 					self.INTERVAL = setInterval(function () {
-						self.getCurrentLive()
-						self.getItemNoteCategories()
+						if (!self.isRosterOnlyPlan()) {
+							self.getCurrentLive()
+							self
+								.getItemNoteCategories()
+								.catch((error) => self.log('warn', 'Error getting item note categories: ' + error))
+						}
 						self.getTeamPositions()
 					}, self.config.pollingRate)
 				} else {
 					self.log(
 						'error',
-						'Cannot start polling because we do not know what plan is being controlled yet. Start controlling a plan first.'
+						'Cannot start polling because we do not know what plan is being controlled yet. Start controlling a plan first.',
 					)
 				}
 			} else {
-				self.getCurrentLive()
+				if (!self.isRosterOnlyPlan()) self.getCurrentLive()
 				self.getTeamPositions()
 			}
 		} catch (error) {
@@ -873,8 +1000,11 @@ module.exports = {
 		try {
 			let serviceTypeId = self.lastServiceTypeId
 			let planId = self.lastPlanId
+			const generation = self.pollingGeneration
 
 			if (serviceTypeId && planId) {
+				const request = (self.teamRequestSequence ?? 0) + 1
+				self.teamRequestSequence = request
 				let url = `${baseAPIUrl}/service_types/${serviceTypeId}/plans/${planId}/team_members?include=person,team&per_page=100`
 
 				if (self.config.verbose) {
@@ -884,7 +1014,15 @@ module.exports = {
 				self
 					.doRest('GET', url, {})
 					.then(function (result) {
-						self.processTeamPositions(result)
+						if (
+							self.lastServiceTypeId === serviceTypeId &&
+							self.lastPlanId === planId &&
+							self.pollingGeneration === generation &&
+							request > (self.lastTeamRequestApplied ?? 0)
+						) {
+							self.lastTeamRequestApplied = request
+							self.processTeamPositions(result)
+						}
 					})
 					.catch(function (message) {
 						self.log('warn', 'Error Getting Team Positions: ' + message)
@@ -928,7 +1066,7 @@ module.exports = {
 					teamName,
 					teamNameId,
 					positionName,
-					status: person.attributes.status, // Only property we care about for change comparison
+					status: person.attributes.status,
 					photoThumbnail: person.attributes.photo_thumbnail,
 				}
 
@@ -958,32 +1096,21 @@ module.exports = {
 				return a.positionName.localeCompare(b.positionName)
 			})
 
-			// Create a summary mapping personId to status for the new data
-			const newSummary = {}
-			newScheduledPeople.forEach((p) => {
-				newSummary[p.personId] = p.status
-			})
-
-			// Create the summary for the previously stored scheduledPeople
-			const oldSummary = {}
-			;(self.scheduledPeople || []).forEach((p) => {
-				oldSummary[p.personId] = p.status
-			})
-
-			// Compare the two summaries to see if any person has been added, removed, or if their status changed.
-			const summariesEqual = (a, b) => {
-				const aKeys = Object.keys(a).sort()
-				const bKeys = Object.keys(b).sort()
-				if (aKeys.length !== bKeys.length) return false
-				for (let i = 0; i < aKeys.length; i++) {
-					if (aKeys[i] !== bKeys[i] || a[aKeys[i]] !== b[bKeys[i]]) {
-						return false
-					}
-				}
-				return true
-			}
-
-			const coreChanged = !summariesEqual(newSummary, oldSummary)
+			// A person may hold multiple roles. Compare the assignment, including name and position,
+			// so swapping two confirmed people or changing one role's status cannot leave stale labels.
+			const summary = (people) =>
+				people.map(({ id, personId, name, teamId, teamName, positionName, status, photoThumbnail }) => [
+					id,
+					personId,
+					name,
+					teamId,
+					teamName,
+					positionName,
+					status,
+					photoThumbnail,
+				])
+			const coreChanged =
+				JSON.stringify(summary(newScheduledPeople)) !== JSON.stringify(summary(self.scheduledPeople || []))
 
 			// Build POSITION_CHOICES for feedbacks.
 			const newChoicesPositions = []
