@@ -63,6 +63,9 @@ class PCOLiveInstance extends InstanceBase {
 		this.lastServiceTypeId = undefined
 		this.lastPlanId = undefined
 		this.lastPlanItemId = undefined
+		this.pendingPlanSelection = undefined
+		this.pollingGeneration = Symbol('polling generation')
+		this.rosterOnlyPlan = undefined
 
 		this.INTERVAL = null
 		this.ITEM_TIME_REMAINING_INTERVAL = null
@@ -108,6 +111,9 @@ class PCOLiveInstance extends InstanceBase {
 		this.lastServiceTypeId = undefined
 		this.lastPlanId = undefined
 		this.lastPlanItemId = undefined
+		this.pendingPlanSelection = undefined
+		this.pollingGeneration = Symbol('polling generation')
+		this.rosterOnlyPlan = undefined
 
 		this.initPCOLive()
 	}
@@ -119,6 +125,9 @@ class PCOLiveInstance extends InstanceBase {
 		this.lastServiceTypeId = undefined
 		this.lastPlanId = undefined
 		this.lastPlanItemId = undefined
+		this.pendingPlanSelection = undefined
+		this.pollingGeneration = Symbol('polling generation')
+		this.rosterOnlyPlan = undefined
 	}
 }
 

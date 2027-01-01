@@ -34,6 +34,7 @@ Add an action to a button and choose the PCO Plan you wish to control.
 - Take Control of Next Plan in Selected Service Type
 - Release Control of Next Plan in Selected Service Type
 - Set Plan Id to poll for variables
+- Set specific Plan Id for polling (optional service type ID for plans outside the upcoming list; roster-only mode reads plan metadata and assignments without polling Services Live)
 
 **Available Variables:**
 

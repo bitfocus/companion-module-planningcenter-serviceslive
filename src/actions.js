@@ -111,7 +111,10 @@ module.exports = {
 				self
 					.getPlanIdOfServiceType(serviceTypeId)
 					.then(function (planId) {
+						self.lastServiceTypeId = serviceTypeId
 						self.lastPlanId = planId
+						self.rosterOnlyPlan = undefined
+						self.pollingGeneration = Symbol('polling generation')
 						self.startInterval()
 
 						self
@@ -447,7 +450,10 @@ module.exports = {
 				self
 					.getPlanIdOfServiceType(serviceTypeId)
 					.then(function (planId) {
+						self.lastServiceTypeId = serviceTypeId
 						self.lastPlanId = planId
+						self.rosterOnlyPlan = undefined
+						self.pollingGeneration = Symbol('polling generation')
 						self.startInterval()
 
 						self
@@ -516,44 +522,51 @@ module.exports = {
 				},
 			],
 			callback: async function (event) {
-				let serviceTypeId = self.getServiceIdFromPlanId(event.options.planid)
-				let planId = event.options.planid
-
-				self.lastServiceTypeId = serviceTypeId
-				self.lastPlanId = planId
-
-				self.getTeamPositions()
-
-				self.checkVariables()
-
-				self.startInterval()
+				try {
+					await self.selectPlanForPolling(String(event.options.planid), '', false)
+				} catch (error) {
+					self.log('error', 'Unable to load plan for polling: ' + error)
+					self.updateStatus(InstanceStatus.UnknownError, 'Unable to load plan for polling: ' + error)
+				}
 			},
 		}
 
 		actions.setPlanIdForPolling_specific = {
 			name: 'Set Plan Id for Polling (Specific Plan Id)',
-			description:
-				'Sets the Plan Id to use for polling. This will be set automatically when you control a plan, but this is useful if you are not controlling a plan and want to poll a specific plan.',
+			description: 'Poll a specific plan without taking control, including plans outside the upcoming plan list.',
 			options: [
 				{
 					type: 'textinput',
 					label: 'PCO Plan Id',
 					id: 'planid',
 					tooltip: 'PCO Plan Id to use.',
+					useVariables: true,
+				},
+				{
+					type: 'textinput',
+					label: 'PCO Service Type Id (optional)',
+					id: 'servicetypeid',
+					default: '',
+					tooltip: 'Required for plans outside the cached list unless a service type is configured.',
+					useVariables: true,
+				},
+				{
+					type: 'checkbox',
+					label: 'Roster only (do not poll Services Live)',
+					id: 'rosterOnly',
+					default: false,
 				},
 			],
-			callback: async function (event) {
-				let planId = await self.parseVariablesInString(event.options.planid)
-				let serviceTypeId = self.getServiceIdFromPlanId(planId)
-
-				self.lastServiceTypeId = serviceTypeId
-				self.lastPlanId = planId
-
-				self.getTeamPositions()
-
-				self.checkVariables()
-
-				self.startInterval()
+			callback: async function (event, context) {
+				try {
+					const parse = context?.parseVariablesInString ?? self.parseVariablesInString.bind(self)
+					const planId = (await parse(String(event.options.planid ?? ''))).trim()
+					const serviceTypeId = (await parse(String(event.options.servicetypeid ?? ''))).trim()
+					await self.selectPlanForPolling(planId, serviceTypeId, event.options.rosterOnly === true)
+				} catch (error) {
+					self.log('error', 'Unable to load plan for polling: ' + error)
+					self.updateStatus(InstanceStatus.UnknownError, 'Unable to load plan for polling: ' + error)
+				}
 			},
 		}
 
